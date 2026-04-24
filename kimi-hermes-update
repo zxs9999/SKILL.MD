@@ -1,0 +1,97 @@
+---
+name: kimi-hermes-update
+title: Fix kimi-for-coding 404 on Hermes v0.11.0
+description: |
+  Hermes v0.11.0 introduced a bug that auto-detects api.kimi.com/coding endpoints
+  as anthropic_messages mode, causing HTTP 404 for kimi-for-coding (k2p6).
+  This skill documents the root cause and the one-line fix.
+trigger: |
+  - Hermes v0.11.0 + kimi-for-coding returns "HTTP 404: The requested resource was not found"
+  - kimi-coding-cn provider fails after updating from v0.9.0
+  - api.kimi.com/coding/v1 endpoint returns 404
+---
+
+# Fix kimi-for-coding on Hermes v0.11.0
+
+## Problem
+
+After updating Hermes from v0.9.0 to v0.11.0, the `kimi-for-coding` model (via `kimi-coding-cn` provider) fails with:
+
+```
+Error: HTTP 404: The requested resource was not found
+Endpoint: https://api.kimi.com/coding/v1
+Model: k2p6
+```
+
+Direct calls with the OpenAI SDK to the same endpoint work fine. The issue is specific to Hermes.
+
+## Root Cause
+
+Commit `fd403854` (v0.11.0) added an auto-detection rule in `hermes_cli/runtime_provider.py`:
+
+```python
+def _detect_api_mode_for_url(base_url: str) -> Optional[str]:
+    ...
+    if hostname == "api.kimi.com" and "/coding" in normalized:
+        return "anthropic_messages"  # <-- This is wrong for kimi-coding-cn
+```
+
+This forces the `api.kimi.com/coding/v1` endpoint to use **Anthropic Messages protocol** instead of the default OpenAI-compatible `chat_completions` protocol. The Kimi Coding endpoint does not accept Anthropic-format requests, so it returns 404.
+
+In v0.9.0 this rule did not exist; the endpoint defaulted to `chat_completions` and worked correctly.
+
+## Fix
+
+Remove the `api.kimi.com/coding` auto-detection rule so the endpoint defaults to `chat_completions` (OpenAI protocol).
+
+### Files to edit
+
+**`hermes_cli/runtime_provider.py`** (and `build/lib/hermes_cli/runtime_provider.py` if present)
+
+Delete these two lines from `_detect_api_mode_for_url()`:
+
+```diff
+-    if hostname == "api.kimi.com" and "/coding" in normalized:
+-        return "anthropic_messages"
+```
+
+Also delete the outdated docstring mention:
+
+```diff
+-    - Kimi Code's ``api.kimi.com/coding`` endpoint also speaks the
+-      Anthropic Messages protocol (the /coding route accepts Claude
+-      Code's native request shape).
+```
+
+### Apply and verify
+
+```bash
+cd ~/.hermes/hermes-agent
+
+# Edit the source file
+sed -i '/if hostname == "api.kimi.com" and "/coding" in normalized:/,/return "anthropic_messages"/d' hermes_cli/runtime_provider.py
+sed -i '/Kimi Code.*api.kimi.com.*coding/d' hermes_cli/runtime_provider.py
+
+# Sync the build copy if it exists
+if [ -f build/lib/hermes_cli/runtime_provider.py ]; then
+    cp hermes_cli/runtime_provider.py build/lib/hermes_cli/runtime_provider.py
+fi
+
+# Re-install
+pip install -e . --break-system-packages --quiet
+
+# Test
+hermes chat -q "你好" --provider kimi-coding-cn -m kimi-for-coding
+```
+
+## Verification Checklist
+
+- [ ] `hermes chat -q "你好" --provider kimi-coding-cn -m kimi-for-coding` responds successfully
+- [ ] Tool calls (e.g., asking for current time) work
+- [ ] Code execution (e.g., Python script generation) works
+
+## Notes
+
+- This fix restores v0.9.0 behavior: `api.kimi.com/coding/v1` uses `chat_completions` (OpenAI SDK format).
+- The `anthropic_messages` mode is intended for endpoints ending in `/anthropic` (e.g., MiniMax, Zhipu GLM proxies), not for Kimi Coding.
+- If you run `hermes update` in the future, this local patch may be overwritten; re-apply after updating until the upstream removes the bad detection rule.
